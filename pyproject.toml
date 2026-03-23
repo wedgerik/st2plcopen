@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.backends.legacy:build"
+
+[project]
+name = "st2plcopen"
+version = "1.0.0"
+description = "Convert IEC 61131-3 Structured Text source files to PLCopen XML (EcoStruxure Machine Expert / CODESYS compatible)"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+keywords = ["plc", "iec61131", "structured-text", "plcopen", "codesys", "eme", "schneider"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Topic :: Software Development :: Build Tools",
+    "Topic :: Software Development :: Code Generators",
+]
+
+[project.scripts]
+st2plcopen = "st2plcopen:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["st2plcopen*"]
