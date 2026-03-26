@@ -255,7 +255,7 @@ def parse_interface_file(content: str) -> dict:
 
     methods = []
     method_pat = re.compile(
-        r'^METHOD\s+.+?(?=^METHOD\s|\bEND_INTERFACE\b)',
+        r'^METHOD\s+.+?(?=^METHOD\s|\bEND_INTERFACE\b|\Z)',
         re.MULTILINE | re.DOTALL | re.IGNORECASE)
     for mm in method_pat.finditer(clean):
         mi = parse_interface_method(mm.group(0))
@@ -371,14 +371,16 @@ def parse_fb_file(content: str) -> dict:
     return result
 
 
-def parse_gvl_file(content: str) -> dict:
+def parse_gvl_file(content: str, filename: str = 'GVL') -> dict:
     """Parse a GVL file (VAR_GLOBAL … END_VAR).
     Handles VAR_GLOBAL CONSTANT, VAR_GLOBAL RETAIN, etc.
     Extracts block header comments (top of file) as documentation.
     """
     clean = re.sub(r'\(\*.*?\*\)', '', content, flags=re.DOTALL)
     variables = []
-    qualified = '{attribute' in content and 'qualified_only' in content
+    qualified   = '{attribute' in content and 'qualified_only' in content
+    is_constant = bool(re.search(r'VAR_GLOBAL\s+CONSTANT', content, re.IGNORECASE))
+    gvl_name    = Path(filename).stem   # 'GVL_Config' from 'GVL_Config.st'
 
     # Extract leading block comment (consecutive // lines before any code)
     header_lines = []
@@ -400,8 +402,8 @@ def parse_gvl_file(content: str) -> dict:
             r'VAR_GLOBAL\s+(?:CONSTANT\s+|RETAIN\s+|PERSISTENT\s+)?(.*?)END_VAR',
             clean, re.IGNORECASE | re.DOTALL):
         variables.extend(parse_var_block(m.group(1)))
-    return {'name': 'GVL', 'variables': variables, 'qualified_only': qualified,
-            'file_doc': file_doc, 'raw_content': content.strip()}
+    return {'name': gvl_name, 'variables': variables, 'qualified_only': qualified,
+            'is_constant': is_constant, 'file_doc': file_doc, 'raw_content': content.strip()}
 
 # ─────────────────────────────────────────────────────────────────────────────
 # XML Generation — helpers
@@ -657,9 +659,11 @@ def gen_pou_xml(info, indent='              '):
 # ─────────────────────────────────────────────────────────────────────────────
 
 def gen_gvl_xml(gvl_info, indent='          '):
-    """Generate <globalVars> element for the GVL."""
-    oid = make_oid('GVL')
-    lines = [f'{indent}<globalVars name="GVL" constant="true">']
+    """Generate <globalVars> element for a GVL."""
+    name        = gvl_info.get('name', 'GVL')
+    oid         = make_oid(name)
+    const_attr  = ' constant="true"' if gvl_info.get('is_constant') else ''
+    lines = [f'{indent}<globalVars name="{name}"{const_attr}>']
     for entry in gvl_info['variables']:
         vname, vtype, vinit = entry[0], entry[1], entry[2]
         vdoc = entry[3] if len(entry) > 3 else None
@@ -787,19 +791,23 @@ def extract_config_oid(hw_adddata: str) -> str:
 # Project Structure (IDE object tree — 3S extension in project-level addData)
 # ─────────────────────────────────────────────────────────────────────────────
 
-def gen_project_structure(folder_map, indent='    ', config_name='Application', cfg_oid=None):
+def gen_project_structure(folder_map, indent='    ', config_name='Application', cfg_oid=None,
+                          gvl_names=None):
     """Generate <ProjectStructure> 3S extension for the IDE folder tree.
 
     Mirrors the src/ directory structure as EME folders under Application.
-    GVL is placed at the Application root level.
+    All GVLs are placed at the Application root level.
 
-    cfg_oid: real ObjectId for the configuration node (from hardware reference);
-             if None, a deterministic UUID is generated from config_name.
+    cfg_oid:   real ObjectId for the configuration node (from hardware reference);
+               if None, a deterministic UUID is generated from config_name.
+    gvl_names: list of GVL names to emit (e.g. ['GVL', 'GVL_Config']).
+               Defaults to ['GVL'] if not provided.
     """
-    app_oid  = make_oid('Application')
-    gvl_oid  = make_oid('GVL')
+    app_oid   = make_oid('Application')
     if cfg_oid is None:
         cfg_oid = make_oid(config_name)
+    if not gvl_names:
+        gvl_names = ['GVL']
 
     def _emit_folder(folder_path, depth_indent):
         """Recursively emit <Folder> with sub-folders then objects."""
@@ -820,7 +828,8 @@ def gen_project_structure(folder_map, indent='    ', config_name='Application', 
     lines.append(f'{indent}  <ProjectStructure>')
     lines.append(f'{indent}    <Object Name="{config_name}" ObjectId="{cfg_oid}">')
     lines.append(f'{indent}      <Object Name="Application" ObjectId="{app_oid}">')
-    lines.append(f'{indent}        <Object Name="GVL" ObjectId="{gvl_oid}" />')
+    for gname in gvl_names:
+        lines.append(f'{indent}        <Object Name="{gname}" ObjectId="{make_oid(gname)}" />')
 
     # Items at src/ root level (no sub-folder)
     for item in folder_map.get('', []):
@@ -887,7 +896,7 @@ def build_xml(src_dir: str, output_file: str,
     datatypes_xml = []   # raw <dataType> fragments (enums, structs)
     ifaces_xml    = []   # <data name=".../interface"> fragments
     pous_xml      = []   # raw <pou> fragments (FBs, programs)
-    gvl_info      = None
+    gvl_list      = []   # list of parsed GVL dicts (one per VAR_GLOBAL file)
     folder_map    = {}   # folder_path -> [items]
 
     st_files = sorted(src_path.rglob('*.st'))
@@ -905,7 +914,7 @@ def build_xml(src_dir: str, output_file: str,
         print(f"  [{kind:14s}] {rel}")
 
         if kind == 'gvl':
-            gvl_info = parse_gvl_file(content)
+            gvl_list.append(parse_gvl_file(content, filename=st_file.name))
 
         elif kind == 'type':
             parsed_types = parse_type_file(content)
@@ -955,8 +964,8 @@ def build_xml(src_dir: str, output_file: str,
     res_oid = make_oid('Application')
     cfg_oid = make_oid(config_name)
 
-    # GVL as <globalVars> directly inside <resource> (10-space indent)
-    gvl_xml = gen_gvl_xml(gvl_info, indent='          ') if gvl_info else ''
+    # GVLs as <globalVars> directly inside <resource> (10-space indent)
+    gvl_xml = '\n'.join(gen_gvl_xml(g, indent='          ') for g in gvl_list)
 
     # Each type/pou wrapped in <data name=".../datatype|pou"> at 12sp, content at 14sp
     def _wrap_data(ns_path, content_xml):
@@ -981,6 +990,7 @@ def build_xml(src_dir: str, output_file: str,
         folder_map,
         config_name = config_name,
         cfg_oid     = real_cfg_oid or None,
+        gvl_names   = [g['name'] for g in gvl_list],
     )
 
     # Configuration-level addData: hardware Device tree (from reference) or minimal objectid
